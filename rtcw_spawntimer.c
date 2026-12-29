@@ -1,6 +1,4 @@
 #define _GNU_SOURCE
-#include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
@@ -13,30 +11,51 @@
 #include <time.h>
 #include <unistd.h>
 
+#define COLOR_RESET  "\033[0m"
+#define COLOR_RED    "\033[31m"
+#define COLOR_YELLOW "\033[33m"
+#define COLOR_GREEN  "\033[32m"
+
 typedef struct {
-    char map_name[64];
-    int axis_ms;   /* g_redlimbotime */
-    int allies_ms; /* g_bluelimbotime */
-} rtcw_serverinfo_t;
+    const char *map_name;
+    int axis_sec;
+    int allies_sec;
+} map_preset_t;
 
 typedef struct {
     int input_fd;
-    pid_t game_pid;
-    rtcw_serverinfo_t serverinfo;
-    int is_axis_enemy; /* 1 = tracking Axis (red), 0 = tracking Allies (blue) */
+    int map_index;
+    int is_axis_enemy; /* 1 = tracking Axis, 0 = tracking Allies */
     int interval_sec;
     int remaining_sec;
     int active;
     int warned_five;
     int key_reset;
     int key_flip_team;
-    int key_rescan;
+    int key_cycle_map;
     int use_audio;
     double last_tick_sec;
-    double last_scan_sec;
 } spawntimer_state_t;
 
 static volatile sig_atomic_t g_running = 1;
+
+/* Edit or add maps and their Axis / Allies spawn intervals (seconds) here */
+static const map_preset_t g_map_presets[] = {
+    { "mp_beach",     40, 30 },
+    { "mp_frostbite", 30, 20 },
+    { "mp_village",   30, 20 },
+    { "mp_ice",       30, 20 },
+    { "mp_base",      30, 20 },
+    { "mp_assault",   30, 20 },
+    { "mp_sub",       30, 20 },
+    { "mp_castle",    30, 20 },
+    { "mp_depot",     30, 20 },
+    { "mp_escape",    30, 20 },
+    { "mp_ufo",       30, 20 },
+    { "mp_keep",      30, 20 },
+};
+
+static const int g_map_count = (int)(sizeof(g_map_presets) / sizeof(g_map_presets[0]));
 
 static void handle_signal(int sig) {
     (void)sig;
@@ -63,237 +82,35 @@ static void audio_notify(const char *msg) {
     }
 }
 
-static int str_contains_ci(const char *haystack, const char *needle) {
-    size_t nlen = strlen(needle);
-    if (nlen == 0) {
-        return 1;
+static const char *timer_color_code(int remaining_sec) {
+    if (remaining_sec > 15) {
+        return COLOR_RED;
     }
-    for (const char *p = haystack; *p != '\0'; ++p) {
-        size_t i = 0;
-        while (p[i] != '\0' && i < nlen &&
-               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
-            ++i;
-        }
-        if (i == nlen) {
-            return 1;
-        }
+    if (remaining_sec > 5) {
+        return COLOR_YELLOW;
     }
-    return 0;
+    return COLOR_GREEN;
 }
 
-static pid_t rtcw_find_game_pid(void) {
-    static const char *const targets[] = {
-        "wolfmp",
-        "iowolfmp",
-        "rtcwpro",
-        "WolfOSP",
-        "WolfMP",
-        "wolfmp_gl_x64",
-        "wolfmp_vk_x64",
-        NULL
-    };
-
-    DIR *proc_dir = opendir("/proc");
-    if (!proc_dir) {
-        return -1;
-    }
-
-    pid_t found_pid = -1;
-    struct dirent *entry;
-    while ((entry = readdir(proc_dir)) != NULL && found_pid < 0) {
-        if (!isdigit((unsigned char)entry->d_name[0])) {
-            continue;
-        }
-        pid_t pid = (pid_t)atoi(entry->d_name);
-        if (pid <= 0 || pid == getpid()) {
-            continue;
-        }
-
-        char cmd_path[64];
-        snprintf(cmd_path, sizeof(cmd_path), "/proc/%d/cmdline", pid);
-        int fd = open(cmd_path, O_RDONLY);
-        if (fd < 0) {
-            continue;
-        }
-
-        char cmdline[1024];
-        ssize_t n = read(fd, cmdline, sizeof(cmdline) - 1);
-        close(fd);
-        if (n <= 0) {
-            continue;
-        }
-        cmdline[n] = '\0';
-
-        for (ssize_t i = 0; i < n; ++i) {
-            if (cmdline[i] == '\0') {
-                cmdline[i] = ' ';
-            }
-        }
-
-        for (int t = 0; targets[t] != NULL; ++t) {
-            if (str_contains_ci(cmdline, targets[t])) {
-                found_pid = pid;
-                break;
-            }
-        }
-    }
-
-    closedir(proc_dir);
-    return found_pid;
-}
-
-static int parse_info_value(const char *buf, const char *key, char *out, size_t out_size) {
-    char needle[64];
-    snprintf(needle, sizeof(needle), "\\%s\\", key);
-    const char *hit = strstr(buf, needle);
-    if (!hit) {
-        return 0;
-    }
-    hit += strlen(needle);
-    size_t len = 0;
-    while (hit[len] && hit[len] != '\\' && hit[len] != '\0' && len < out_size - 1) {
-        out[len] = hit[len];
-        len++;
-    }
-    out[len] = '\0';
-    return len > 0;
-}
-
-static int rtcw_read_serverinfo(pid_t pid, const rtcw_serverinfo_t *current, rtcw_serverinfo_t *out) {
-    char maps_path[64], mem_path[64];
-    snprintf(maps_path, sizeof(maps_path), "/proc/%d/maps", pid);
-    snprintf(mem_path, sizeof(mem_path), "/proc/%d/mem", pid);
-
-    FILE *maps = fopen(maps_path, "r");
-    int mem_fd = open(mem_path, O_RDONLY);
-    if (!maps || mem_fd < 0) {
-        if (maps) fclose(maps);
-        if (mem_fd >= 0) close(mem_fd);
-        return 0;
-    }
-
-    char line[512];
-    int found_any = 0;
-    int found_different = 0;
-    rtcw_serverinfo_t best;
-    memset(&best, 0, sizeof(best));
-
-    while (fgets(line, sizeof(line), maps)) {
-        unsigned long start = 0, end = 0;
-        char perms[8] = {0};
-        if (sscanf(line, "%lx-%lx %7s", &start, &end, perms) != 3) {
-            continue;
-        }
-        if (perms[0] != 'r' || perms[1] != 'w') {
-            continue;
-        }
-
-        size_t region_size = end - start;
-        if (region_size == 0 || region_size > 64 * 1024 * 1024) {
-            continue;
-        }
-
-        char *buf = malloc(region_size + 1);
-        if (!buf) {
-            continue;
-        }
-
-        ssize_t n = pread(mem_fd, buf, region_size, (off_t)start);
-        if (n > 0) {
-            buf[n] = '\0';
-            const char *cursor = buf;
-            while ((cursor = strstr(cursor, "\\g_redlimbotime\\")) != NULL) {
-                size_t offset = (size_t)(cursor - buf);
-                const char *slice = buf + (offset > 512 ? offset - 512 : 0);
-
-                rtcw_serverinfo_t cand;
-                memset(&cand, 0, sizeof(cand));
-                char red_str[32], blue_str[32], map_str[64];
-
-                if (parse_info_value(slice, "g_redlimbotime", red_str, sizeof(red_str)) &&
-                    parse_info_value(slice, "g_bluelimbotime", blue_str, sizeof(blue_str))) {
-                    cand.axis_ms = atoi(red_str);
-                    cand.allies_ms = atoi(blue_str);
-                    if (parse_info_value(slice, "mapname", map_str, sizeof(map_str))) {
-                        snprintf(cand.map_name, sizeof(cand.map_name), "%s", map_str);
-                    }
-
-                    int is_diff = (current->map_name[0] != '\0') &&
-                                  (strcmp(cand.map_name, current->map_name) != 0 ||
-                                   cand.axis_ms != current->axis_ms ||
-                                   cand.allies_ms != current->allies_ms);
-
-                    if (is_diff) {
-                        best = cand;
-                        found_any = 1;
-                        found_different = 1;
-                    } else if (!found_different) {
-                        best = cand;
-                        found_any = 1;
-                    }
-                }
-                cursor += 16; /* advance past "\\g_redlimbotime\\" */
-            }
-        }
-        free(buf);
-    }
-
-    close(mem_fd);
-    fclose(maps);
-
-    if (found_any) {
-        *out = best;
-    }
-    return found_any;
-}
-
-static void spawntimer_apply_interval(spawntimer_state_t *state) {
-    int ms = state->is_axis_enemy ? state->serverinfo.axis_ms : state->serverinfo.allies_ms;
-    if (ms > 0) {
-        state->interval_sec = ms / 1000;
-        if (state->interval_sec <= 0) {
-            state->interval_sec = 1;
-        }
+static void spawntimer_apply_map(spawntimer_state_t *state) {
+    const map_preset_t *m = &g_map_presets[state->map_index];
+    state->interval_sec = state->is_axis_enemy ? m->axis_sec : m->allies_sec;
+    if (state->active && state->remaining_sec > state->interval_sec) {
+        state->remaining_sec = state->interval_sec;
     }
 }
 
-static void spawntimer_scan_memory(spawntimer_state_t *state) {
-    if (state->game_pid <= 0 || kill(state->game_pid, 0) != 0) {
-        pid_t pid = rtcw_find_game_pid();
-        if (pid != state->game_pid) {
-            state->game_pid = pid;
-            if (pid > 0) {
-                printf("\r[PROC] Attached to RtCW PID %d                  \n", pid);
-                fflush(stdout);
-            }
-        }
-    }
-
-    if (state->game_pid <= 0) {
-        return;
-    }
-
-    rtcw_serverinfo_t next_info;
-    memset(&next_info, 0, sizeof(next_info));
-    if (!rtcw_read_serverinfo(state->game_pid, &state->serverinfo, &next_info)) {
-        return;
-    }
-
-    int changed = (strcmp(state->serverinfo.map_name, next_info.map_name) != 0) ||
-                  (state->serverinfo.axis_ms != next_info.axis_ms) ||
-                  (state->serverinfo.allies_ms != next_info.allies_ms);
-
-    if (changed) {
-        state->serverinfo = next_info;
-        spawntimer_apply_interval(state);
-        printf("\r[INFO] map=%s axis=%ds allies=%ds | enemy=%s (%ds)\n",
-               state->serverinfo.map_name[0] ? state->serverinfo.map_name : "unknown",
-               state->serverinfo.axis_ms / 1000,
-               state->serverinfo.allies_ms / 1000,
-               state->is_axis_enemy ? "axis" : "allies",
-               state->interval_sec);
-        fflush(stdout);
-    }
+static void spawntimer_print_status(const spawntimer_state_t *state) {
+    const map_preset_t *m = &g_map_presets[state->map_index];
+    const char *color = timer_color_code(state->remaining_sec);
+    printf("\r[%s] Enemy (%s): %s%2ds%s / %2ds        ",
+           m->map_name,
+           state->is_axis_enemy ? "axis" : "allies",
+           color,
+           state->remaining_sec,
+           COLOR_RESET,
+           state->interval_sec);
+    fflush(stdout);
 }
 
 static void spawntimer_reset(spawntimer_state_t *state) {
@@ -301,9 +118,7 @@ static void spawntimer_reset(spawntimer_state_t *state) {
     state->remaining_sec = state->interval_sec;
     state->warned_five = 0;
     state->last_tick_sec = clock_now_sec();
-    printf("\r[SYNC] Enemy (%s) wave reset -> %2ds       ",
-           state->is_axis_enemy ? "axis" : "allies", state->remaining_sec);
-    fflush(stdout);
+    spawntimer_print_status(state);
     if (state->use_audio) {
         audio_notify("set");
     }
@@ -311,21 +126,35 @@ static void spawntimer_reset(spawntimer_state_t *state) {
 
 static void spawntimer_flip_enemy(spawntimer_state_t *state) {
     state->is_axis_enemy = !state->is_axis_enemy;
-    spawntimer_apply_interval(state);
-    printf("\r[TEAM] Enemy -> %s (%2ds)                   ",
-           state->is_axis_enemy ? "axis" : "allies", state->interval_sec);
+    spawntimer_apply_map(state);
+    const map_preset_t *m = &g_map_presets[state->map_index];
+    printf("\r[TEAM] %s -> enemy=%s (%2ds)              ",
+           m->map_name,
+           state->is_axis_enemy ? "axis" : "allies",
+           state->interval_sec);
     fflush(stdout);
     if (state->use_audio) {
         audio_notify(state->is_axis_enemy ? "axis" : "allies");
     }
 }
 
-static void spawntimer_update(spawntimer_state_t *state, double now_sec) {
-    if (now_sec - state->last_scan_sec >= 2.0) {
-        state->last_scan_sec = now_sec;
-        spawntimer_scan_memory(state);
+static void spawntimer_cycle_map(spawntimer_state_t *state) {
+    state->map_index = (state->map_index + 1) % g_map_count;
+    spawntimer_apply_map(state);
+    const map_preset_t *m = &g_map_presets[state->map_index];
+    printf("\r[MAP] %s (axis=%ds, allies=%ds) | enemy=%s (%ds)   ",
+           m->map_name,
+           m->axis_sec,
+           m->allies_sec,
+           state->is_axis_enemy ? "axis" : "allies",
+           state->interval_sec);
+    fflush(stdout);
+    if (state->use_audio) {
+        audio_notify(m->map_name);
     }
+}
 
+static void spawntimer_update(spawntimer_state_t *state, double now_sec) {
     if (!state->active) {
         return;
     }
@@ -350,18 +179,29 @@ static void spawntimer_update(spawntimer_state_t *state, double now_sec) {
         int overshoot = -state->remaining_sec;
         state->remaining_sec = state->interval_sec - (overshoot % state->interval_sec);
         state->warned_five = 0;
-        printf("\r[WAVE] ENEMY SPAWNED! Next: %2ds (%s)      ",
-               state->remaining_sec, state->is_axis_enemy ? "axis" : "allies");
+        const map_preset_t *m = &g_map_presets[state->map_index];
+        printf("\r[%s] %sWAVE! ENEMY SPAWNED!%s Next: %2ds (%s)   ",
+               m->map_name,
+               COLOR_GREEN,
+               COLOR_RESET,
+               state->remaining_sec,
+               state->is_axis_enemy ? "axis" : "allies");
         fflush(stdout);
         if (state->use_audio) {
             audio_notify("spawn");
         }
     } else {
-        printf("\r[TIME] Enemy (%s): %2ds / %2ds              ",
-               state->is_axis_enemy ? "axis" : "allies",
-               state->remaining_sec, state->interval_sec);
-        fflush(stdout);
+        spawntimer_print_status(state);
     }
+}
+
+static int find_map_index(const char *map_name) {
+    for (int i = 0; i < g_map_count; ++i) {
+        if (strcmp(g_map_presets[i].map_name, map_name) == 0) {
+            return i;
+        }
+    }
+    return -1;
 }
 
 static void print_usage(const char *prog) {
@@ -369,24 +209,34 @@ static void print_usage(const char *prog) {
         "Usage: %s -d <event_device> [options]\n"
         "Options:\n"
         "  -d <path>      Input device (e.g. /dev/input/by-id/...-event-kbd)\n"
+        "  -m <map>       Initial map (default: mp_beach)\n"
         "  -e <team>      Initial enemy team: axis | allies (default: axis)\n"
-        "  -i <seconds>   Fallback interval before memory scan hits (default: 30)\n"
         "  -q             Quiet mode (disable espeak-ng audio cues)\n",
         prog);
 }
 
 int main(int argc, char **argv) {
     const char *device_path = NULL;
+    int map_index = 0;
     int is_axis_enemy = 1;
-    int default_interval = 30;
     int use_audio = 1;
 
     int opt;
-    while ((opt = getopt(argc, argv, "d:e:i:qh")) != -1) {
+    while ((opt = getopt(argc, argv, "d:m:e:qh")) != -1) {
         switch (opt) {
             case 'd':
                 device_path = optarg;
                 break;
+            case 'm': {
+                int idx = find_map_index(optarg);
+                if (idx >= 0) {
+                    map_index = idx;
+                } else {
+                    fprintf(stderr, "Unknown map '%s', defaulting to %s.\n",
+                            optarg, g_map_presets[0].map_name);
+                }
+                break;
+            }
             case 'e':
                 if (strcmp(optarg, "allies") == 0) {
                     is_axis_enemy = 0;
@@ -396,10 +246,6 @@ int main(int argc, char **argv) {
                     fprintf(stderr, "Invalid team '%s'. Use 'axis' or 'allies'.\n", optarg);
                     return 1;
                 }
-                break;
-            case 'i':
-                default_interval = atoi(optarg);
-                if (default_interval <= 0) default_interval = 30;
                 break;
             case 'q':
                 use_audio = 0;
@@ -427,26 +273,28 @@ int main(int argc, char **argv) {
     signal(SIGTERM, handle_signal);
     signal(SIGCHLD, SIG_IGN);
 
-    double now = clock_now_sec();
     spawntimer_state_t state = {
         .input_fd = fd,
-        .game_pid = -1,
+        .map_index = map_index,
         .is_axis_enemy = is_axis_enemy,
-        .interval_sec = default_interval,
-        .remaining_sec = default_interval,
+        .interval_sec = 0,
+        .remaining_sec = 0,
         .active = 0,
         .warned_five = 0,
         .key_reset = KEY_F5,
         .key_flip_team = KEY_F6,
-        .key_rescan = KEY_F7,
+        .key_cycle_map = KEY_F7,
         .use_audio = use_audio,
-        .last_tick_sec = now,
-        .last_scan_sec = now - 2.0 /* trigger immediate scan on startup */
+        .last_tick_sec = clock_now_sec()
     };
+    spawntimer_apply_map(&state);
+    state.remaining_sec = state.interval_sec;
 
-    printf("RtCW Spawntimer running (device=%s, initial enemy=%s, fallback=%ds)\n",
-           device_path, state.is_axis_enemy ? "axis" : "allies", state.interval_sec);
-    printf("Controls: [F5] sync/reset | [F6] flip enemy team | [F7] rescan mem | [Ctrl+C] quit\n");
+    const map_preset_t *m = &g_map_presets[state.map_index];
+    printf("RtCW Spawntimer running (map=%s, axis=%ds, allies=%ds, enemy=%s)\n",
+           m->map_name, m->axis_sec, m->allies_sec,
+           state.is_axis_enemy ? "axis" : "allies");
+    printf("Controls: [F5] sync/reset | [F6] flip enemy team | [F7] cycle map | [Ctrl+C] quit\n");
 
     struct pollfd pfd = { .fd = state.input_fd, .events = POLLIN };
     struct input_event ev;
@@ -460,8 +308,8 @@ int main(int argc, char **argv) {
                         spawntimer_reset(&state);
                     } else if (ev.code == state.key_flip_team) {
                         spawntimer_flip_enemy(&state);
-                    } else if (ev.code == state.key_rescan) {
-                        spawntimer_scan_memory(&state);
+                    } else if (ev.code == state.key_cycle_map) {
+                        spawntimer_cycle_map(&state);
                     }
                 }
             }
@@ -469,7 +317,8 @@ int main(int argc, char **argv) {
         spawntimer_update(&state, clock_now_sec());
     }
 
-    printf("\nExiting.\n");
+    printf("%s\nExiting.\n", COLOR_RESET);
     close(fd);
     return 0;
 }
+
