@@ -11,12 +11,12 @@
 #include <time.h>
 #include <unistd.h>
 
-#define COLOR_RESET  "\033[0m"
-#define COLOR_BOLD   "\033[1m"
-#define COLOR_DIM    "\033[2m"
-#define COLOR_RED    "\033[31m"
-#define COLOR_YELLOW "\033[33m"
-#define COLOR_GREEN  "\033[32m"
+#define COLOUR_RESET  "\033[0m"
+#define COLOUR_BOLD   "\033[1m"
+#define COLOUR_DIM    "\033[2m"
+#define COLOUR_RED    "\033[31m"
+#define COLOUR_YELLOW "\033[33m"
+#define COLOUR_GREEN  "\033[32m"
 
 #define MAX_MAPS      128
 #define MAP_NAME_LEN  64
@@ -77,12 +77,12 @@ static void audio_notify(const char *msg) {
 
 static const char *timer_color_code(int remaining_sec) {
     if (remaining_sec > 15) {
-        return COLOR_RED;
+        return COLOUR_RED;
     }
     if (remaining_sec > 5) {
-        return COLOR_YELLOW;
+        return COLOUR_YELLOW;
     }
-    return COLOR_GREEN;
+    return COLOUR_GREEN;
 }
 
 static void maps_load_defaults(spawntimer_state_t *state) {
@@ -210,7 +210,7 @@ static void spawntimer_print_status(const spawntimer_state_t *state) {
     const char *style = "";
 
     if (state->active && state->remaining_sec <= 8 && state->remaining_sec > 0) {
-        style = state->pulse_on ? COLOR_BOLD : COLOR_DIM;
+        style = state->pulse_on ? COLOUR_BOLD : COLOUR_DIM;
     }
 
     printf("\r[%s] Enemy (%s): %s%s%2ds%s / %2ds        ",
@@ -219,7 +219,7 @@ static void spawntimer_print_status(const spawntimer_state_t *state) {
            color,
            style,
            state->remaining_sec,
-           COLOR_RESET,
+           COLOUR_RESET,
            state->interval_sec);
     fflush(stdout);
 }
@@ -309,8 +309,8 @@ static void spawntimer_update(spawntimer_state_t *state, double now_sec) {
         const map_preset_t *m = &state->maps[state->map_index];
         printf("\r[%s] %sWAVE! ENEMY SPAWNED!%s Next: %2ds (%s)   ",
                m->map_name,
-               COLOR_GREEN,
-               COLOR_RESET,
+               COLOUR_GREEN,
+               COLOUR_RESET,
                state->remaining_sec,
                state->is_axis_enemy ? "axis" : "allies");
         fflush(stdout);
@@ -455,7 +455,7 @@ int main(int argc, char **argv) {
         spawntimer_update(&state, clock_now_sec());
     }
 
-    printf("%s\nExiting.\n", COLOR_RESET);
+    printf("%s\nExiting.\n", COLOUR_RESET);
     close(fd);
     return 0;
 }
