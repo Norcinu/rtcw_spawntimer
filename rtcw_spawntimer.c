@@ -42,6 +42,7 @@ typedef struct {
     int key_flip_team;
     int key_cycle_map;
     int key_reload;
+    int key_edit;
     int use_audio;
     double last_tick_sec;
     int pulse_on;
@@ -154,6 +155,79 @@ static int maps_load_config(spawntimer_state_t *state, const char *path) {
     return 0;
 }
 
+static int maps_upsert_entry(const char *path, const char *map_name, int axis_sec, int allies_sec) {
+    if (axis_sec <= 0 || allies_sec <= 0) {
+        fprintf(stderr, "Error: axis and allies spawn times must be positive integers.\n");
+        return 0;
+    }
+
+    FILE *fp = fopen(path, "r");
+    char lines[512][256];
+    int line_count = 0;
+    int updated = 0;
+
+    if (fp) {
+        while (fgets(lines[line_count], sizeof(lines[line_count]), fp) && line_count < 511) {
+            char *p = lines[line_count];
+            while (*p == ' ' || *p == '\t') {
+                ++p;
+            }
+            if (*p != '\0' && *p != '\n' && *p != '#') {
+                char existing_name[MAP_NAME_LEN];
+                int dummy_axis = 0, dummy_allies = 0;
+                if (sscanf(p, "%63s %d %d", existing_name, &dummy_axis, &dummy_allies) == 3 &&
+                    strcmp(existing_name, map_name) == 0) {
+                    snprintf(lines[line_count], sizeof(lines[line_count]),
+                             "%-16s %d %d\n", map_name, axis_sec, allies_sec);
+                    updated = 1;
+                }
+            }
+            ++line_count;
+        }
+        fclose(fp);
+    }
+
+    if (!updated && line_count < 512) {
+        if (line_count > 0) {
+            size_t len = strlen(lines[line_count - 1]);
+            if (len > 0 && lines[line_count - 1][len - 1] != '\n') {
+                if (len + 1 < sizeof(lines[line_count - 1])) {
+                    lines[line_count - 1][len] = '\n';
+                    lines[line_count - 1][len + 1] = '\0';
+                }
+            }
+        }
+        snprintf(lines[line_count], sizeof(lines[line_count]),
+                 "%-16s %d %d\n", map_name, axis_sec, allies_sec);
+        ++line_count;
+    }
+    
+    fp = fopen(path, "w");
+    if (!fp) {
+        fprintf(stderr, "Failed to write '%s': %s\n", path, strerror(errno));
+        return 0;
+    }
+
+    for (int i = 0; i < line_count; ++i) {
+        fputs(lines[i], fp);
+    }
+    fclose(fp);
+
+    printf("[CONF] %s '%s' -> axis=%ds, allies=%ds in %s\n",
+           updated ? "Updated" : "Added", map_name, axis_sec, allies_sec, path);
+    return 1;
+}
+
+static void maps_print_all(const spawntimer_state_t *state) {
+    printf("Loaded %d maps:\n", state->map_count);
+    for (int i = 0; i < state->map_count; ++i) {
+        printf("  %-16s axis=%2ds  allies=%2ds\n",
+               state->maps[i].map_name,
+               state->maps[i].axis_sec,
+               state->maps[i].allies_sec);
+    }
+}
+
 static int find_map_index(const spawntimer_state_t *state, const char *map_name) {
     for (int i = 0; i < state->map_count; ++i) {
         if (strcmp(state->maps[i].map_name, map_name) == 0) {
@@ -202,6 +276,95 @@ static void spawntimer_reload_maps(spawntimer_state_t *state) {
     if (state->use_audio) {
         audio_notify("reloaded");
     }
+}
+
+static void spawntimer_edit_menu(spawntimer_state_t *state) {
+    char buf[128];
+    char name[MAP_NAME_LEN];
+    const map_preset_t *cur = &state->maps[state->map_index];
+    int axis_sec = cur->axis_sec;
+    int allies_sec = cur->allies_sec;
+
+    printf("\n\n=== Edit / Add Map (%s) ===\n", state->config_path);
+    printf("Alt+Tab here to type. Press Enter to keep current value, or 'q' to cancel.\n");
+
+    printf("Map name [%s]: ", cur->map_name);
+    fflush(stdout);
+    if (!fgets(buf, sizeof(buf), stdin)) {
+        return;
+    }
+    buf[strcspn(buf, "\r\n")] = '\0';
+    if (strcmp(buf, "q") == 0 || strcmp(buf, "Q") == 0) {
+        printf("[EDIT] Cancelled.\n");
+        state->last_tick_sec = clock_now_sec();
+        state->last_pulse_sec = state->last_tick_sec;
+        return;
+    }
+    snprintf(name, sizeof(name), "%.*s", 
+            (int)(sizeof(name) - 1),
+            (buf[0] != '\0') ? buf : cur->map_name);
+
+    printf("Axis spawn seconds [%d]: ", axis_sec);
+    fflush(stdout);
+    if (!fgets(buf, sizeof(buf), stdin)) {
+        return;
+    }
+    buf[strcspn(buf, "\r\n")] = '\0';
+    if (strcmp(buf, "q") == 0 || strcmp(buf, "Q") == 0) {
+        printf("[EDIT] Cancelled.\n");
+        state->last_tick_sec = clock_now_sec();
+        state->last_pulse_sec = state->last_tick_sec;
+        return;
+    }
+    if (buf[0] != '\0') {
+        int val = atoi(buf);
+        if (val <= 0) {
+            printf("[EDIT] Invalid Axis time, cancelled.\n");
+            state->last_tick_sec = clock_now_sec();
+            state->last_pulse_sec = state->last_tick_sec;
+            return;
+        }
+        axis_sec = val;
+    }
+
+    printf("Allies spawn seconds [%d]: ", allies_sec);
+    fflush(stdout);
+    if (!fgets(buf, sizeof(buf), stdin)) {
+        return;
+    }
+    buf[strcspn(buf, "\r\n")] = '\0';
+    if (strcmp(buf, "q") == 0 || strcmp(buf, "Q") == 0) {
+        printf("[EDIT] Cancelled.\n");
+        state->last_tick_sec = clock_now_sec();
+        state->last_pulse_sec = state->last_tick_sec;
+        return;
+    }
+    if (buf[0] != '\0') {
+        int val = atoi(buf);
+        if (val <= 0) {
+            printf("[EDIT] Invalid Allies time, cancelled.\n");
+            state->last_tick_sec = clock_now_sec();
+            state->last_pulse_sec = state->last_tick_sec;
+            return;
+        }
+        allies_sec = val;
+    }
+
+    if (maps_upsert_entry(state->config_path, name, axis_sec, allies_sec)) {
+        if (maps_load_config(state, state->config_path) > 0) {
+            int idx = find_map_index(state, name);
+            if (idx >= 0) {
+                state->map_index = idx;
+                spawntimer_apply_map(state);
+            }
+        }
+        if (state->use_audio) {
+            audio_notify("saved");
+        }
+    }
+
+    state->last_tick_sec = clock_now_sec();
+    state->last_pulse_sec = state->last_tick_sec;
 }
 
 static void spawntimer_print_status(const spawntimer_state_t *state) {
@@ -330,19 +493,37 @@ static void print_usage(const char *prog) {
         "  -c <file>      Map config file (default: maps.cfg)\n"
         "  -m <map>       Initial map (defaults to first entry)\n"
         "  -e <team>      Initial enemy team: axis | allies (default: axis)\n"
+        "  -l             List maps in config and exit\n"
+        "  -s <m:ax:al>   Add/update map in config (e.g -s mp_beach:35:25) and exit\n"
         "  -q             Quiet mode (disable espeak-ng audio cues)\n",
         prog);
+}
+
+static void path_shorten_home(const char *path, char *out, size_t out_size) {
+    const char *home = getenv("HOME");
+    if (home && home[0] != '\0') {
+        size_t home_len = strlen(home);
+        if (strncmp(path, home, home_len) == 0 &&
+            (path[home_len] == '/' || path[home_len] == '\0')) {
+            snprintf(out, out_size, "~%s", path + home_len);
+            return;
+        }
+    }
+    snprintf(out, out_size, "%s", path);
 }
 
 int main(int argc, char **argv) {
     const char *device_path = NULL;
     const char *config_path = "maps.cfg";
     const char *initial_map = NULL;
+    const char *set_spec    = NULL;
+
     int is_axis_enemy = 1;
     int use_audio = 1;
+    int list_only = 0;
 
     int opt;
-    while ((opt = getopt(argc, argv, "d:c:m:e:qh")) != -1) {
+    while ((opt = getopt(argc, argv, "d:c:m:e:s:lqh")) != -1) {
         switch (opt) {
             case 'd':
                 device_path = optarg;
@@ -363,6 +544,12 @@ int main(int argc, char **argv) {
                     return 1;
                 }
                 break;
+            case 'l':
+                list_only = 1;
+                break;
+            case 's':
+                set_spec = optarg;
+                break;
             case 'q':
                 use_audio = 0;
                 break;
@@ -371,6 +558,31 @@ int main(int argc, char **argv) {
                 print_usage(argv[0]);
                 return 1;
         }
+    }
+
+    if (set_spec) {
+        char name[MAP_NAME_LEN];
+        int axis_sec = 0, allies_sec = 0;
+        
+        if (sscanf(set_spec, "%63[^:]:%d:%d", name, &axis_sec, &allies_sec) != 3) {
+            fprintf(stderr, "Invalid format for -s. use map_name:axis_sec:allied_sec (e.g. mp_beach:35:25)\n");
+            return 1;
+        }
+
+        return maps_upsert_entry(config_path, name, axis_sec, allies_sec) ? 0 : 1;
+    }
+
+    if (list_only) {
+        spawntimer_state_t tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        
+        if (maps_load_config(&tmp, config_path) <= 0) {
+            maps_load_defaults(&tmp);
+            printf("[CONF] Could not load '%s' (showing built-in defaults)\n", config_path);
+        }
+        
+        maps_print_all(&tmp);
+        return 0;
     }
 
     if (!device_path) {
@@ -398,6 +610,7 @@ int main(int argc, char **argv) {
     state.key_flip_team = KEY_F6;
     state.key_cycle_map = KEY_F7;
     state.key_reload = KEY_F8;
+    state.key_edit = KEY_F9;
     state.use_audio = use_audio;
     state.last_tick_sec = clock_now_sec();
     state.pulse_on = 1;
@@ -429,8 +642,12 @@ int main(int argc, char **argv) {
     printf("RtCW Spawntimer running (map=%s, axis=%ds, allies=%ds, enemy=%s)\n",
            m->map_name, m->axis_sec, m->allies_sec,
            state.is_axis_enemy ? "axis" : "allies");
-    printf("Controls: [F5] sync/reset | [F6] flip enemy team | [F7] cycle map | [F8] reload %s | [Ctrl+C] quit\n",
-           state.config_path);
+
+    char display_path[256];
+    path_shorten_home(state.config_path, display_path, sizeof(display_path));
+
+    printf("Controls: [F5] sync/reset | [F6] flip enemy team | [F7] cycle map | [F8] reload %s | [F9] edit/add map | [Ctrl+C] quit\n",
+           display_path);
 
     struct pollfd pfd = { .fd = state.input_fd, .events = POLLIN };
     struct input_event ev;
@@ -448,6 +665,11 @@ int main(int argc, char **argv) {
                         spawntimer_cycle_map(&state);
                     } else if (ev.code == state.key_reload) {
                         spawntimer_reload_maps(&state);
+                    } else if (ev.code == state.key_edit) {
+                        spawntimer_edit_menu(&state);
+                        /* Drain any evdev key events queued while typing in the menu */
+                        while (read(state.input_fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+                        }
                     }
                 }
             }
