@@ -11,12 +11,14 @@
 #include <time.h>
 #include <unistd.h>
 
-#define COLOUR_RESET  "\033[0m"
-#define COLOUR_BOLD   "\033[1m"
-#define COLOUR_DIM    "\033[2m"
-#define COLOUR_RED    "\033[31m"
-#define COLOUR_YELLOW "\033[33m"
-#define COLOUR_GREEN  "\033[32m"
+#define COLOUR_RESET        "\033[0m"
+#define COLOUR_BOLD         "\033[1m"
+#define COLOUR_DIM          "\033[2m"
+#define COLOUR_RED          "\033[31m"
+#define COLOUR_YELLOW       "\033[33m"
+#define COLOUR_GREEN        "\033[32m"
+#define COLOUR_AXIS_RED     "\033[91m"
+#define COLOUR_ALLIED_BLUE  "\033[94m"
 
 #define MAX_MAPS      128
 #define MAP_NAME_LEN  64
@@ -76,7 +78,7 @@ static void audio_notify(const char *msg) {
     }
 }
 
-static const char *timer_color_code(int remaining_sec) {
+static const char *timer_colour_code(int remaining_sec) {
     if (remaining_sec > 15) {
         return COLOUR_RED;
     }
@@ -84,6 +86,12 @@ static const char *timer_color_code(int remaining_sec) {
         return COLOUR_YELLOW;
     }
     return COLOUR_GREEN;
+}
+
+static const char *team_name_coloured(int is_axis) {
+    return is_axis
+        ? COLOUR_AXIS_RED "axis" COLOUR_RESET
+        : COLOUR_ALLIED_BLUE "allies" COLOUR_RESET;
 }
 
 static void maps_load_defaults(spawntimer_state_t *state) {
@@ -369,7 +377,7 @@ static void spawntimer_edit_menu(spawntimer_state_t *state) {
 
 static void spawntimer_print_status(const spawntimer_state_t *state) {
     const map_preset_t *m = &state->maps[state->map_index];
-    const char *color = timer_color_code(state->remaining_sec);
+    const char *colour = timer_colour_code(state->remaining_sec);
     const char *style = "";
 
     if (state->active && state->remaining_sec <= 8 && state->remaining_sec > 0) {
@@ -378,8 +386,8 @@ static void spawntimer_print_status(const spawntimer_state_t *state) {
 
     printf("\r[%s] Enemy (%s): %s%s%2ds%s / %2ds        ",
            m->map_name,
-           state->is_axis_enemy ? "axis" : "allies",
-           color,
+           team_name_coloured(state->is_axis_enemy), // ? "axis" : "allies",
+           colour,
            style,
            state->remaining_sec,
            COLOUR_RESET,
@@ -475,7 +483,7 @@ static void spawntimer_update(spawntimer_state_t *state, double now_sec) {
                COLOUR_GREEN,
                COLOUR_RESET,
                state->remaining_sec,
-               state->is_axis_enemy ? "axis" : "allies");
+               team_name_coloured(state->is_axis_enemy));// ? "axis" : "allies");
         fflush(stdout);
         if (state->use_audio) {
             audio_notify("spawn");
